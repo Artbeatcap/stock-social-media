@@ -16,6 +16,9 @@ server-backup/DOWNLOADED_FILES_SUMMARY.md
 # Reconciliation extracts (scripts/reconcile_pull_server_tar.sh --extract)
 server-backup/.reconcile/
 
+# Weekly brief run logs (feed, drafts, errors). Written on the server; keep 12 weeks there.
+server-backup/logs/
+
 # Byte-compiled / optimized / DLL files
 __pycache__/
 *.py[cod]

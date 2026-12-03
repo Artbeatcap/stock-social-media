@@ -24,7 +24,7 @@ NY = timezone("America/New_York")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from emailer import render_weekly_brief, send_weekly_brief_direct, send_weekly_brief
-from weekly_brief_v2 import build_weekly_brief, BriefDataUnavailable
+from weekly_brief_v2 import build_weekly_brief, check_weekly_prose, BriefDataUnavailable
 from weekly_content_publisher import publish_weekly_content, summarize_contract_keys
 
 logger = logging.getLogger("weekly_brief_sender")
@@ -80,12 +80,44 @@ def save_preview(html_content: str, label: str = "Weekly"):
     except Exception as e:
         logger.warning(f"Could not save preview: {e}")
 
+def _parse_as_of(value: str) -> datetime:
+    try:
+        parsed = datetime.strptime(value, "%Y-%m-%d")
+    except ValueError as exc:
+        raise ValueError(f"--as-of must be YYYY-MM-DD, got {value!r}") from exc
+    return NY.localize(datetime(parsed.year, parsed.month, parsed.day, 18, 0))
+
+
+def run_check_only(folder: Path) -> List[str]:
+    """Rerun the numeric check on a saved feed and draft. No model, mail, or Slack."""
+    folder = Path(folder)
+    feed_path = folder / "feed.txt"
+    if not feed_path.is_file():
+        raise FileNotFoundError(f"No feed.txt in {folder}")
+    draft_path = folder / "draft_2.md"
+    if not draft_path.is_file():
+        draft_path = folder / "draft_1.md"
+    if not draft_path.is_file():
+        raise FileNotFoundError(f"No draft_1.md in {folder}")
+    feed = feed_path.read_text(encoding="utf-8")
+    draft = draft_path.read_text(encoding="utf-8")
+    ctx_path = folder / "ctx.json"
+    ctx = json.loads(ctx_path.read_text(encoding="utf-8")) if ctx_path.is_file() else {}
+    errors = check_weekly_prose(draft, ctx, feed)
+    if errors:
+        print("\n".join(errors))
+    else:
+        print("numeric-check ok")
+    return errors
+
+
 def run_weekly_brief(
     *,
     dry_run: bool = False,
     test_email: Optional[str] = None,
     source: Optional[Path] = None,
     skip_confirm: bool = False,
+    as_of: Optional[datetime] = None,
 ) -> str:
     """Build, render, and send (or dry-run) the v2 weekly brief.
 
@@ -100,7 +132,7 @@ def run_weekly_brief(
         logger.info("Loaded weekly context from %s", src)
     else:
         logger.info("Building weekly brief with v2 pipeline.")
-        context = build_weekly_brief()
+        context = build_weekly_brief(as_of=as_of, notify=not dry_run)
 
     dr = context.get("date_range", {})
     label = dr.get("label") or datetime.now(tz=NY).strftime("Week of %Y-%m-%d")
@@ -158,13 +190,34 @@ def main():
     parser.add_argument("--source", help="Path to weekly JSON file (optional)", required=False)
     parser.add_argument("--dry-run", action="store_true", help="Write files but do not send")
     parser.add_argument("--test-email", help="Send to a single email for testing")
+    parser.add_argument("--as-of", metavar="YYYY-MM-DD", help="Run as if today is this New York date")
+    parser.add_argument(
+        "--check-only",
+        metavar="FOLDER",
+        help="Rerun the numeric check on a saved feed.txt and draft. No model, email, or Slack.",
+    )
     args = parser.parse_args()
+
+    if args.check_only:
+        try:
+            errors = run_check_only(Path(args.check_only))
+        except (OSError, ValueError, json.JSONDecodeError) as exc:
+            logger.error("Weekly check failed: %s", exc)
+            sys.exit(1)
+        sys.exit(1 if errors else 0)
+
+    try:
+        as_of = _parse_as_of(args.as_of) if args.as_of else None
+    except ValueError as exc:
+        logger.error("%s", exc)
+        sys.exit(1)
 
     try:
         run_weekly_brief(
             dry_run=args.dry_run,
             test_email=args.test_email,
             source=Path(args.source) if args.source else None,
+            as_of=as_of,
         )
     except BriefDataUnavailable as err:
         logger.error("Weekly brief aborted: %s", err)

@@ -8,10 +8,13 @@ code owns the numbers + the LLM owns the synthesis
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import logging
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from market_brief_generator import (
@@ -98,6 +101,7 @@ You write the WEEKLY recap email for US options/swing traders.
 
 NON-NEGOTIABLE RULES
 - Use ONLY the DATA FEED. Never invent tickers, levels, percentages, dates, or catalysts.
+- Copy every number from the feed as shown, or rounded. Never compute a new number. Write small counts in words.
 - Every ticker you name with a $ MUST appear in the feed. If it's not in the feed, don't name it.
 - No financial advice. Analysis, context, and level-based scenarios only — never "buy/sell".
 - US Eastern Time, US market focus. Round sensibly.
@@ -671,20 +675,6 @@ def _find_fabricated(text: str, allowed: set) -> List[str]:
     return sorted(t for t in cashtags if t not in allowed)
 
 
-_WORD_NUMBERS = {
-    "one": 1, "two": 2, "three": 3, "four": 4, "five": 5, "six": 6,
-    "seven": 7, "eight": 8, "nine": 9, "ten": 10, "eleven": 11, "twelve": 12,
-    "fifteen": 15, "twenty": 20, "thirty": 30, "forty": 40, "fifty": 50,
-    "hundred": 100,
-}
-_NUMBER_WORD = "|".join(_WORD_NUMBERS)
-_POINT_CLAIM = re.compile(
-    rf"\b(?P<num>{_NUMBER_WORD}|\d+(?:\.\d+)?)\b(?:\s+\w+){{0,5}}\s+points?\b",
-    re.I,
-)
-_PERCENT_CLAIM = re.compile(r"\b(?P<num>\d+(?:\.\d+)?)\s*(?:%|percent)\b", re.I)
-_DOLLAR_CLAIM = re.compile(r"\$(?P<num>\d+(?:,\d{3})*(?:\.\d+)?)")
-_BARE_NUMBER = re.compile(r"(?<![\d.])(\d+(?:\.\d+)?)(?![\d.])")
 _BULL_BREADTH = re.compile(
     r"most stocks[^.]{0,48}(held|hold up|higher|gained|advanced|rose)|"
     r"broad(?:ly)?[^.]{0,40}(higher|upside|held up|advance)|"
@@ -698,107 +688,94 @@ _BEAR_BREADTH = re.compile(
 )
 
 
-def _claim_value(raw: str) -> Optional[float]:
-    key = (raw or "").strip().lower().replace(",", "")
-    if key in _WORD_NUMBERS:
-        return float(_WORD_NUMBERS[key])
-    return _parse_num(key)
-
-
-def _near(value: float, pool: List[float], tol: float) -> bool:
-    return any(abs(abs(value) - abs(item)) <= tol for item in pool)
-
-
 def _number_pools(ctx: Dict[str, Any]) -> Dict[str, Any]:
-    percents: List[float] = []
-    prices: List[float] = []
-    points: List[float] = []
-    counts: List[float] = []
-    for row in ctx.get("tape") or []:
-        pct = row.get("pct")
-        price = _parse_num(row.get("price"))
-        if pct is not None:
-            percents.append(float(pct))
-        if price is not None:
-            prices.append(price)
-            if pct is not None:
-                points.append(abs(price * float(pct) / 100.0))
-    for row in ctx.get("sectors") or []:
-        if row.get("pct") is not None:
-            percents.append(float(row["pct"]))
-    for row in ctx.get("movers") or []:
-        pct = _parse_num(row.get("pct"))
-        if pct is not None:
-            percents.append(pct)
-    for levels in (ctx.get("levels") or {}).values():
-        for key in ("pivot", "support", "support2", "resistance", "resistance2"):
-            value = _parse_num((levels or {}).get(key))
-            if value is not None:
-                prices.append(value)
+    """Advancer and decliner counts for the breadth-direction check only."""
     breadth = ((ctx.get("internals") or {}).get("breadth") or {})
     adv = breadth.get("advancers")
     dec = breadth.get("decliners")
-    if adv is not None:
-        counts.append(float(adv))
-    if dec is not None:
-        counts.append(float(dec))
     return {
-        "percents": percents,
-        "prices": prices,
-        "points": points,
-        "counts": counts,
         "advancers": None if adv is None else float(adv),
         "decliners": None if dec is None else float(dec),
     }
 
 
-def _narrative_without_mover_why(md: str) -> str:
-    return re.sub(r"^##\s+MOVER WHY\b[\s\S]*", "", md or "", flags=re.MULTILINE).strip()
+_SECTION_HEADER = re.compile(r"^##\s+(.+?)\s*$", re.MULTILINE)
+_SNIPPET_LIMIT = 80
+# Slack alert body. Cut on a line boundary once this is passed; never mid-figure.
+ALERT_CHAR_LIMIT = 3000
+_LOG_KEEP_WEEKS = 12
 
 
-def _span_inside(spans: List[Tuple[int, int]], start: int, end: int) -> bool:
-    return any(start >= a and end <= b for a, b in spans)
+def _section_at(text: str, pos: int) -> str:
+    current = "PROSE"
+    for match in _SECTION_HEADER.finditer(text or ""):
+        if match.start() <= pos:
+            current = match.group(1).strip().upper()
+        else:
+            break
+    return current
 
 
-def check_weekly_prose(md: str, ctx: Dict[str, Any]) -> List[str]:
-    """Every claimed number has to come from the feed, in the right unit."""
-    text = _narrative_without_mover_why(md)
-    pools = _number_pools(ctx)
+def _sentence_boundary(text: str, index: int) -> bool:
+    """A period between digits is a decimal point, not the end of a sentence."""
+    ch = text[index]
+    if ch in "!?\n":
+        return True
+    if ch != ".":
+        return False
+    prev_digit = index > 0 and text[index - 1].isdigit()
+    next_digit = index + 1 < len(text) and text[index + 1].isdigit()
+    return not (prev_digit and next_digit)
+
+
+def _sentence_snippet(text: str, start: int, end: int, limit: int = _SNIPPET_LIMIT) -> str:
+    left = start
+    while left > 0 and not _sentence_boundary(text, left - 1):
+        left -= 1
+    while left < start and text[left].isspace():
+        left += 1
+    right = end
+    while right < len(text) and not _sentence_boundary(text, right):
+        right += 1
+    sentence = re.sub(r"\s+", " ", text[left:right]).strip()
+    if len(sentence) <= limit:
+        return sentence
+    figure = re.sub(r"\s+", " ", text[start:end]).strip()
+    idx = sentence.find(figure)
+    if idx < 0:
+        idx = 0
+    figure_end = idx + len(figure)
+    if figure_end <= limit:
+        cut = sentence[:limit]
+        space = cut.rfind(" ")
+        if space >= figure_end:
+            cut = cut[:space]
+        return cut.rstrip() + "..."
+    window = sentence[idx:idx + limit]
+    return window.rstrip() + "..."
+
+
+def _format_miss(text: str, claim) -> str:
+    section = _section_at(text, claim.start)
+    snippet = _sentence_snippet(text, claim.start, claim.end)
+    return f'"{claim.raw}" ({claim.unit}) in {section}: "{snippet}" not in feed'
+
+
+def check_weekly_prose(md: str, ctx: Dict[str, Any], feed: str = "") -> List[str]:
+    """Every claimed number has to come from the feed string, in the same unit."""
+    from numeric_claims import allowed_from_feed, is_non_data, matches_allowed, parse_numbers
+
+    text = md or ""
+    allowed = allowed_from_feed(feed or "")
     errors: List[str] = []
-    consumed: List[Tuple[int, int]] = []
+    for claim in parse_numbers(text):
+        if is_non_data(text, claim):
+            continue
+        if matches_allowed(claim, allowed):
+            continue
+        errors.append(_format_miss(text, claim))
 
-    for match in _PERCENT_CLAIM.finditer(text):
-        consumed.append(match.span())
-        value = _claim_value(match.group("num"))
-        if value is None or not _near(value, pools["percents"], 0.15):
-            errors.append(f"{match.group(0).strip()} does not match a percent in the feed")
-    for match in _DOLLAR_CLAIM.finditer(text):
-        consumed.append(match.span())
-        value = _claim_value(match.group("num"))
-        if value is None or not _near(value, pools["prices"], 0.5):
-            errors.append(f"{match.group(0).strip()} does not match a price in the feed")
-    for match in _POINT_CLAIM.finditer(text):
-        consumed.append(match.span())
-        value = _claim_value(match.group("num"))
-        if value is None or not _near(value, pools["points"], 1.0):
-            errors.append(
-                f"'{match.group(0).strip()}' does not match a point move in the feed"
-            )
-    allowed_bare = pools["percents"] + pools["prices"] + pools["points"] + pools["counts"]
-    for match in _BARE_NUMBER.finditer(text):
-        if _span_inside(consumed, match.start(), match.end()):
-            continue
-        if re.match(r"(?:%|percent|points?)", text[match.end():], re.I):
-            continue
-        raw = match.group(1)
-        if re.fullmatch(r"\d{4}", raw) and 1990 <= int(raw) <= 2039:
-            continue
-        if re.match(r"\s*-?\s*(day|dma|week)", text[match.end():], re.I):
-            continue
-        value = _claim_value(raw)
-        if value is None or not _near(value, allowed_bare, 0.5):
-            errors.append(f"{raw} does not match a value in the feed")
-
+    pools = _number_pools(ctx)
     adv = pools["advancers"]
     dec = pools["decliners"]
     if adv is not None and dec is not None:
@@ -826,17 +803,103 @@ def check_weekly_prose(md: str, ctx: Dict[str, Any]) -> List[str]:
     return errors
 
 
-def _alert_weekly_failure(message: str) -> None:
-    logger.error("weekly brief aborted: %s", message)
+def _clip_alert_text(text: str, limit: int = ALERT_CHAR_LIMIT) -> str:
+    """Keep whole lines. Append +N more once the body would pass the limit."""
+    if len(text) <= limit:
+        return text
+    lines = text.splitlines() or [text]
+    kept: List[str] = []
+    for line in lines:
+        hidden_if_added = len(lines) - (len(kept) + 1)
+        tail = f"\n+{hidden_if_added} more" if hidden_if_added else ""
+        candidate = "\n".join(kept + [line])
+        if len(candidate) + len(tail) > limit:
+            break
+        kept.append(line)
+    hidden = len(lines) - len(kept)
+    if not kept:
+        return lines[0]
+    body = "\n".join(kept)
+    if hidden:
+        return body + f"\n+{hidden} more"
+    return body
+
+
+def _alert_weekly_failure(
+    message: str,
+    log_dir: Optional[Path] = None,
+    *,
+    notify: bool = True,
+) -> None:
+    text = message if log_dir is None else f"{message}\nlog: {log_dir}"
+    logger.error("weekly brief aborted: %s", text)
+    if not notify:
+        return
     url = os.getenv("SLACK_WEBHOOK_URL", "").strip()
     if not url:
         return
+    payload = _clip_alert_text(f"Weekly brief aborted: {text}", limit=ALERT_CHAR_LIMIT)
     try:
         import requests
 
-        requests.post(url, json={"text": f"Weekly brief aborted: {message[:500]}"}, timeout=8)
+        requests.post(url, json={"text": payload}, timeout=8)
     except Exception as exc:
         logger.warning("weekly alert failed: %s", exc)
+
+
+def _weekly_log_root() -> Path:
+    override = os.getenv("WEEKLY_LOG_DIR", "").strip()
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parent / "logs" / "weekly"
+
+
+def _prune_weekly_logs(root: Path, keep: int = _LOG_KEEP_WEEKS) -> None:
+    dated = [p for p in root.iterdir() if p.is_dir() and re.fullmatch(r"\d{4}-\d{2}-\d{2}", p.name)]
+    dated.sort(key=lambda p: p.name)
+    for old in dated[:-keep]:
+        shutil.rmtree(old)
+
+
+def _save_weekly_run(
+    week_ending: str,
+    feed: str,
+    drafts: List[str],
+    errors: List[str],
+    ctx: Optional[Dict[str, Any]],
+) -> Optional[Path]:
+    root = _weekly_log_root()
+    folder = root / week_ending
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "feed.txt").write_text(feed or "", encoding="utf-8")
+    (folder / "draft_1.md").write_text(drafts[0] if drafts else "", encoding="utf-8")
+    draft_2 = folder / "draft_2.md"
+    if len(drafts) > 1:
+        draft_2.write_text(drafts[1], encoding="utf-8")
+    elif draft_2.exists():
+        draft_2.unlink()
+    (folder / "errors.json").write_text(json.dumps(errors, indent=2), encoding="utf-8")
+    (folder / "ctx.json").write_text(
+        json.dumps(ctx or {}, indent=2, default=str),
+        encoding="utf-8",
+    )
+    _prune_weekly_logs(root)
+    logger.info("weekly run saved to %s", folder)
+    return folder
+
+
+def _safe_save_weekly_run(
+    week_ending: str,
+    feed: str,
+    drafts: List[str],
+    errors: List[str],
+    ctx: Optional[Dict[str, Any]],
+) -> Optional[Path]:
+    try:
+        return _save_weekly_run(week_ending, feed, drafts, errors, ctx)
+    except OSError as exc:
+        logger.error("weekly log save failed: %s", exc)
+        return None
 
 
 def _llm(user: str, max_tokens: int = 1800, temp: float = 0.7) -> str:
@@ -865,11 +928,19 @@ def _finish_draft(md: str, allowed: set) -> str:
     return md
 
 
-def _synthesize(feed: str, allowed: set, ctx: Optional[Dict[str, Any]] = None) -> str:
+def _synthesize(
+    feed: str,
+    allowed: set,
+    ctx: Optional[Dict[str, Any]] = None,
+    *,
+    week_ending: str,
+    notify: bool = True,
+) -> str:
     if not os.getenv("ANTHROPIC_API_KEY"):
         raise BriefDataUnavailable("ANTHROPIC_API_KEY missing; cannot synthesize weekly brief")
 
     user = f"DATA FEED\n--------\n{feed}\n\nWrite the weekly email now using ONLY the feed."
+    drafts: List[str] = []
     md = _llm(user)
     bad = _find_fabricated(md, allowed)
     if bad:
@@ -880,23 +951,44 @@ def _synthesize(feed: str, allowed: set, ctx: Optional[Dict[str, Any]] = None) -
             "Rewrite using ONLY tickers present in the DATA FEED."
         )
     md = _finish_draft(md, allowed)
+    drafts.append(md)
+
+    def _checked(current: str) -> List[str]:
+        try:
+            return check_weekly_prose(current, ctx or {}, feed)
+        except Exception as exc:
+            message = f"numeric-check crashed: {exc}"
+            folder = _safe_save_weekly_run(week_ending, feed, drafts, [message], ctx)
+            _alert_weekly_failure(message, folder, notify=notify)
+            raise BriefDataUnavailable(message) from exc
+
     if ctx is None:
+        folder = _safe_save_weekly_run(week_ending, feed, drafts, [], None)
+        logger.info("numeric-check skipped (%s)", folder)
         return md
 
-    errors = check_weekly_prose(md, ctx)
+    errors = _checked(md)
     if not errors:
-        logger.info("numeric-check ok")
+        folder = _safe_save_weekly_run(week_ending, feed, drafts, [], ctx)
+        logger.info("numeric-check ok (%s)", folder)
         return md
-    logger.warning("numeric-check failed: %s", "; ".join(errors))
-    md = _llm(user + "\n\nVIOLATION: " + "; ".join(errors) + " Rewrite so every number and breadth claim matches the feed.")
+    logger.warning("numeric-check failed:\n%s", "\n".join(errors))
+    md = _llm(
+        user
+        + "\n\nVIOLATION:\n"
+        + "\n".join(errors)
+        + "\nReplace with the feed value or remove."
+    )
     md = _finish_draft(md, allowed)
-    errors = check_weekly_prose(md, ctx)
+    drafts.append(md)
+    errors = _checked(md)
+    folder = _safe_save_weekly_run(week_ending, feed, drafts, errors, ctx)
     if errors:
-        message = "numeric-check failed: " + "; ".join(errors)
+        message = "numeric-check failed:\n" + "\n".join(errors)
         logger.warning(message)
-        _alert_weekly_failure(message)
+        _alert_weekly_failure(message, folder, notify=notify)
         raise BriefDataUnavailable(message)
-    logger.info("numeric-check ok")
+    logger.info("numeric-check ok (%s)", folder)
     return md
 
 
@@ -982,9 +1074,9 @@ def _md_paragraphs_to_html(text: str) -> str:
     return "\n".join(html_blocks)
 
 
-def build_weekly_brief() -> Dict[str, Any]:
+def build_weekly_brief(as_of: Optional[datetime] = None, *, notify: bool = True) -> Dict[str, Any]:
     """Assemble the full context for weekly_brief.html.jinja (v2)."""
-    now = datetime.now(tz=NY)
+    now = as_of or datetime.now(tz=NY)
     mon, fri = _last_completed_week_range(now)
     week_label = _fmt_week_label(mon, fri)
     next_mon = fri + timedelta(days=3)
@@ -1019,7 +1111,7 @@ def build_weekly_brief() -> Dict[str, Any]:
     if vix_pct is None:
         vix_pct = _vix_change_from_yahoo(mon, fri)
     if vix_pct is None:
-        _alert_weekly_failure("Missing VIX weekly change")
+        _alert_weekly_failure("Missing VIX weekly change", notify=notify)
         raise BriefDataUnavailable("Missing VIX weekly change")
     tape.append({
         "symbol": "VIX",
@@ -1078,7 +1170,10 @@ def build_weekly_brief() -> Dict[str, Any]:
         week_label, tape, sectors, movers, levels, week_ahead, internals, earnings
     )
     allowed = _allowed_tickers(tape, sectors, movers) | _earnings_symbols(earnings)
+    week_ending = fri.strftime("%Y-%m-%d")
     check_ctx = {
+        "week_ending": week_ending,
+        "week_label": week_label,
         "tape": tape,
         "sectors": sectors,
         "movers": movers,
@@ -1086,7 +1181,7 @@ def build_weekly_brief() -> Dict[str, Any]:
         "internals": internals,
         "week_ahead_bullets": week_ahead,
     }
-    md = _synthesize(feed, allowed, check_ctx)
+    md = _synthesize(feed, allowed, check_ctx, week_ending=week_ending, notify=notify)
     movers = _apply_mover_whys(md, movers)
     for row in movers:
         row.pop("_headlines", None)
