@@ -24,7 +24,8 @@ NY = timezone("America/New_York")
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from emailer import render_weekly_brief, send_weekly_brief_direct, send_weekly_brief
-from market_brief_generator import build_weekly_brief, BriefDataUnavailable
+from weekly_brief_v2 import build_weekly_brief, BriefDataUnavailable
+from weekly_content_publisher import publish_weekly_content, summarize_contract_keys
 
 logger = logging.getLogger("weekly_brief_sender")
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
@@ -67,15 +68,6 @@ def get_weekly_subscribers() -> List[str]:
             return []
         return [e.strip() for e in weekly_to.split(',') if e.strip()]
 
-def render_weekly_email(context: dict) -> tuple[str, str]:
-    """Render weekly email HTML and text via weekly templates (fallback to morning if needed)."""
-    try:
-        return render_weekly_brief(context)
-    except Exception as e:
-        logger.warning(f"render_weekly_brief failed ({e}); falling back to morning templates.")
-        from emailer import render_morning_brief
-        return render_morning_brief(context)
-
 def save_preview(html_content: str, label: str = "Weekly"):
     """Save latest weekly brief for the Flask preview route"""
     try:
@@ -88,6 +80,79 @@ def save_preview(html_content: str, label: str = "Weekly"):
     except Exception as e:
         logger.warning(f"Could not save preview: {e}")
 
+def run_weekly_brief(
+    *,
+    dry_run: bool = False,
+    test_email: Optional[str] = None,
+    source: Optional[Path] = None,
+    skip_confirm: bool = False,
+) -> str:
+    """Build, render, and send (or dry-run) the v2 weekly brief.
+
+    Raises BriefDataUnavailable / RuntimeError on hard failure instead of
+    swapping in a different template or inventing content.
+    """
+    if source:
+        src = Path(source)
+        if not src.exists():
+            raise FileNotFoundError(f"Source file not found: {src}")
+        context = load_weekly_context_from_json(src)
+        logger.info("Loaded weekly context from %s", src)
+    else:
+        logger.info("Building weekly brief with v2 pipeline.")
+        context = build_weekly_brief()
+
+    dr = context.get("date_range", {})
+    label = dr.get("label") or datetime.now(tz=NY).strftime("Week of %Y-%m-%d")
+    subject = context.get("subject") or f"Options Plunge — Weekly Brief — {label}"
+    if context.get("data_stale"):
+        subject = f"[Partial data] {subject}"
+
+    html, text = render_weekly_brief(context)
+
+    if dry_run:
+        outdir = Path("out/weekly") / datetime.now(tz=NY).strftime("%Y-%m-%d")
+        outdir.mkdir(parents=True, exist_ok=True)
+        (outdir / "weekly.html").write_text(html, encoding="utf-8")
+        (outdir / "weekly.txt").write_text(text, encoding="utf-8")
+        logger.info("Dry-run files saved to %s", outdir)
+        save_preview(html, label="Weekly (dry-run)")
+        logger.info("ChartSignl contract keys: %s", summarize_contract_keys(context))
+        return str(outdir)
+
+    if test_email:
+        recipients = [test_email]
+        logger.info("Sending weekly brief to test recipient: %s", test_email)
+    else:
+        recipients = get_weekly_subscribers()
+        if not recipients:
+            raise RuntimeError("No recipients configured")
+        if not skip_confirm and os.getenv("CONFIRM_SEND") != "1":
+            raise RuntimeError("Set CONFIRM_SEND=1 to confirm weekly send")
+
+    success = send_weekly_brief(html, text, subject, recipients) or send_weekly_brief_direct(
+        html, text, subject, recipients
+    )
+    if not success:
+        raise RuntimeError("Weekly brief send failed")
+    logger.info("Weekly brief sent to %s recipients", len(recipients))
+    save_preview(html, label="Weekly")
+    publish_weekly_content(context)
+    return "static/uploads/brief_weekly_latest.html"
+
+
+def send_weekly_brief_admin(*, force: bool = False) -> str:
+    """Admin/manual send: Sunday-only unless force=True. Uses the v2 pipeline."""
+    now = datetime.now(tz=NY)
+    if not force and now.weekday() != 6:
+        msg = (
+            f"Weekly brief blocked — today is {now.strftime('%A %Y-%m-%d %H:%M %Z')}, not Sunday."
+        )
+        logger.info(msg)
+        return msg
+    return run_weekly_brief(skip_confirm=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Send Weekly Market Brief")
     parser.add_argument("--source", help="Path to weekly JSON file (optional)", required=False)
@@ -95,68 +160,17 @@ def main():
     parser.add_argument("--test-email", help="Send to a single email for testing")
     args = parser.parse_args()
 
-    context: dict
-    if args.source:
-        src = Path(args.source)
-        if not src.exists():
-            logger.error(f"Source file not found: {src}")
-            sys.exit(1)
-        context = load_weekly_context_from_json(src)
-        logger.info(f"Loaded weekly context from {src}")
-    else:
-        logger.info("No --source provided; building weekly brief with hybrid pipeline.")
-        try:
-            context = build_weekly_brief()
-        except BriefDataUnavailable as err:
-            logger.error(f"Weekly brief aborted: {err}")
-            sys.exit(1)
-
-    # Subject
-    dr = context.get("date_range", {})
-    label = dr.get("label") or datetime.now(tz=NY).strftime("Week of %Y-%m-%d")
-    subject = context.get("subject") or f"Options Plunge — Weekly Brief — {label}"
-
-    # Render templates
     try:
-        html, text = render_weekly_email(context)
-    except Exception as e:
-        logger.error(f"Template rendering failed: {e}")
+        run_weekly_brief(
+            dry_run=args.dry_run,
+            test_email=args.test_email,
+            source=Path(args.source) if args.source else None,
+        )
+    except BriefDataUnavailable as err:
+        logger.error("Weekly brief aborted: %s", err)
         sys.exit(1)
-
-    # Test vs production
-    if args.test_email:
-        recipients = [args.test_email]
-        logger.info(f"Sending weekly brief to test recipient: {args.test_email}")
-    else:
-        recipients = get_weekly_subscribers()
-        if not recipients:
-            logger.error("No recipients configured")
-            sys.exit(1)
-        confirm = os.getenv("CONFIRM_SEND")
-        if confirm != "1":
-            logger.error("Set CONFIRM_SEND=1 to confirm weekly send")
-            sys.exit(1)
-
-    # Dry run?
-    if args.dry_run:
-        outdir = Path("out/weekly") / datetime.now(tz=NY).strftime("%Y-%m-%d")
-        outdir.mkdir(parents=True, exist_ok=True)
-        (outdir / "weekly.html").write_text(html, encoding="utf-8")
-        (outdir / "weekly.txt").write_text(text, encoding="utf-8")
-        logger.info(f"Dry-run files saved to {outdir}")
-        save_preview(html, label="Weekly (dry-run)")
-        return
-
-    # Send
-    try:
-        success = send_weekly_brief(html, text, subject, recipients) or send_weekly_brief_direct(html, text, subject, recipients)
-        if not success:
-            logger.error("Weekly brief send failed")
-            sys.exit(1)
-        logger.info(f"Weekly brief sent to {len(recipients)} recipients")
-        save_preview(html, label="Weekly")
     except Exception as e:
-        logger.error(f"Error sending weekly brief: {e}")
+        logger.error("Error sending weekly brief: %s", e)
         sys.exit(1)
 
 if __name__ == "__main__":
