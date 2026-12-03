@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import sys
 from datetime import date, datetime
@@ -21,7 +22,7 @@ Tech led while rates stayed in focus.
 SPY finished the week higher. $SPY and $QQQ both advanced as $XLK outperformed.
 
 ## KEY LEVEL
-Watch $SPY at 610 — a break above opens room toward resistance.
+Watch $SPY at $610 — a break above opens room toward resistance.
 
 ## WEEK AHEAD
 Catalysts lean macro-heavy; vol may stay bid into payrolls.
@@ -208,7 +209,7 @@ class TestWeeklyBriefHelpers:
         from weekly_brief_v2 import check_weekly_prose
 
         errors = check_weekly_prose(
-            "QQQ lost more than five points.",
+            "## WEEK IN REVIEW\nQQQ lost 5 points.\n",
             {
                 "tape": [{"symbol": "QQQ", "price": "$752.00", "pct": -5.32}],
                 "sectors": [],
@@ -217,8 +218,11 @@ class TestWeeklyBriefHelpers:
                 "internals": {},
                 "week_ahead_bullets": [],
             },
+            "  QQQ: $752.00 (-5.32% on the week)\n",
         )
-        assert any("points" in err for err in errors)
+        assert len(errors) == 1
+        assert "points" in errors[0]
+        assert "5" in errors[0]
 
     def test_breadth_claim_fails_when_decliners_lead(self):
         from weekly_brief_v2 import check_weekly_prose
@@ -548,3 +552,294 @@ class TestRunWeeklyBriefFailClosed:
         }
         with pytest.raises(RuntimeError, match="template boom"):
             run_weekly_brief(dry_run=True)
+
+
+FIXTURES = Path(__file__).resolve().parent / "fixtures" / "weekly"
+
+
+def _fixture(name: str) -> str:
+    return (FIXTURES / name).read_text(encoding="utf-8")
+
+
+class TestParseNumbers:
+    def test_thousands_dollars_percent_and_scale(self):
+        from numeric_claims import parse_numbers
+
+        one = parse_numbers("1,817")
+        assert [(c.value, c.unit) for c in one] == [(1817, "count")]
+        assert one[0].raw == "1,817"
+
+        shares = parse_numbers("164,044")
+        assert [(c.value, c.unit) for c in shares] == [(164044, "count")]
+
+        price = parse_numbers("$1,234.50")
+        assert price[0].value == pytest.approx(1234.5)
+        assert price[0].unit == "price"
+        assert price[0].precision == 2
+
+        pct = parse_numbers("-2.35%")
+        assert pct[0].value == pytest.approx(-2.35)
+        assert pct[0].unit == "percent"
+
+        billions = parse_numbers("$700 billion")
+        assert billions[0].value == pytest.approx(7e11)
+        assert billions[0].unit == "usd_amount"
+        assert len(billions) == 1
+
+    def test_sentence_final_number_and_percent_punctuation(self):
+        from numeric_claims import parse_numbers
+
+        ended = "The ratio was 0.24."
+        parsed = parse_numbers(ended)
+        assert parsed[0].raw == "0.24"
+        assert parsed[0].value == pytest.approx(0.24)
+        assert ended[parsed[0].end] == "."
+
+        punct = parse_numbers("Up 2.5%, then flat.")
+        assert punct[0].raw == "2.5%"
+        assert punct[0].unit == "percent"
+        assert punct[0].value == pytest.approx(2.5)
+
+    def test_shown_precision_half_unit(self):
+        from numeric_claims import agrees
+
+        assert agrees(728, 0, 728.32)
+        assert not agrees(730, 0, 728.32)
+        assert agrees(1.8, 1, 1.83)
+        assert not agrees(1.8, 1, 1.86)
+
+
+class TestWeeklyNumericCheck:
+    def test_breadth_counts_with_commas_pass(self):
+        from weekly_brief_v2 import check_weekly_prose
+
+        errors = check_weekly_prose(
+            "## WEEK IN REVIEW\n"
+            "Decliners hit 1,817 against 436 advancers, a ratio of 0.24 on the day.\n",
+            {"internals": {"breadth": {"advancers": 436, "decliners": 1817}}, "week_ahead_bullets": []},
+            _fixture("ad_breadth.txt"),
+        )
+        assert errors == []
+
+    def test_share_count_absent_from_the_feed_is_one_error(self):
+        from weekly_brief_v2 import check_weekly_prose
+
+        errors = check_weekly_prose(
+            "## WEEK IN REVIEW\n164,044 shares changed hands.\n",
+            {"internals": {"breadth": {"advancers": 436, "decliners": 1817}}, "week_ahead_bullets": []},
+            _fixture("ad_breadth.txt"),
+        )
+        assert len(errors) == 1
+        assert '"164,044" (count) in WEEK IN REVIEW:' in errors[0]
+        assert "not in feed" in errors[0]
+
+    def test_scaled_dollar_amount_is_not_a_price(self):
+        from weekly_brief_v2 import check_weekly_prose
+
+        feed = _fixture("headline_billion.txt")
+        ok = check_weekly_prose(
+            "## WEEK IN REVIEW\nThe board approved a $700 billion buyback.\n",
+            {"week_ahead_bullets": []},
+            feed,
+        )
+        assert ok == []
+        bad = check_weekly_prose(
+            "## WEEK IN REVIEW\nThe stock closed at $700.\n",
+            {"week_ahead_bullets": []},
+            feed,
+        )
+        assert len(bad) == 1
+        assert '"$700" (price)' in bad[0]
+        headline_pct = check_weekly_prose(
+            "## MOVER WHY\n$ACME: shares jumped 40%.\n",
+            {"week_ahead_bullets": []},
+            feed,
+        )
+        assert len(headline_pct) == 1
+        assert "40%" in headline_pct[0]
+        assert "(percent)" in headline_pct[0]
+
+    def test_weekly_percent_is_checked(self):
+        from weekly_brief_v2 import check_weekly_prose
+
+        errors = check_weekly_prose(
+            "## WEEK IN REVIEW\nSPY fell 2.5% on the week.\n",
+            {"week_ahead_bullets": []},
+            _fixture("spy_down.txt"),
+        )
+        assert len(errors) == 1
+        assert '"2.5%" (percent)' in errors[0]
+
+    def test_index_names_tenor_quarter_and_week_dates_pass(self):
+        from weekly_brief_v2 import check_weekly_prose
+
+        errors = check_weekly_prose(
+            "## WEEK IN REVIEW\n"
+            "The S&P 500, the 10-year and Q3 framed Week of November 16–20, 2026.\n",
+            {"week_ahead_bullets": []},
+            _fixture("week_label.txt"),
+        )
+        assert errors == []
+
+    def test_rounding_follows_shown_precision(self):
+        from weekly_brief_v2 import check_weekly_prose
+
+        feed = _fixture("spy_down.txt")
+        assert check_weekly_prose(
+            "## KEY LEVEL\nWatch $SPY at $728.\n",
+            {"week_ahead_bullets": []},
+            feed,
+        ) == []
+        missed = check_weekly_prose(
+            "## KEY LEVEL\nWatch $SPY at $730.\n",
+            {"week_ahead_bullets": []},
+            feed,
+        )
+        assert len(missed) == 1
+        assert '"$730" (price)' in missed[0]
+
+    def test_snippet_does_not_split_on_a_decimal(self):
+        from weekly_brief_v2 import check_weekly_prose
+
+        errors = check_weekly_prose(
+            "## KEY LEVEL\nResistance is $747.88 — price closed the week at 738.86.\n",
+            {"week_ahead_bullets": []},
+            "  SPY: $747.88\n",
+        )
+        assert len(errors) == 1
+        assert errors[0].startswith('"738.86" (count) in KEY LEVEL:')
+        assert 'Resistance is $747.88' in errors[0]
+
+    def test_prompt_forbids_computed_numbers(self):
+        from weekly_brief_v2 import WEEKLY_EMAIL_SYSTEM
+
+        assert "Copy every number from the feed as shown, or rounded." in WEEKLY_EMAIL_SYSTEM
+        assert "Never compute a new number." in WEEKLY_EMAIL_SYSTEM
+        assert "Write small counts in words." in WEEKLY_EMAIL_SYSTEM
+
+
+class TestWeeklyRunLogAndAlert:
+    def test_alert_cuts_on_a_line_boundary(self, monkeypatch):
+        from weekly_brief_v2 import _alert_weekly_failure
+
+        monkeypatch.setenv("SLACK_WEBHOOK_URL", "https://hooks.example/weekly")
+        monkeypatch.setattr("weekly_brief_v2.ALERT_CHAR_LIMIT", 220)
+        lines = [
+            f'"fig{i}" (count) in WEEK IN REVIEW: "Decliners hit fig{i} against the tape" not in feed'
+            for i in range(8)
+        ]
+        with patch("requests.post") as posted:
+            _alert_weekly_failure("\n".join(lines), Path("logs/weekly/2026-11-27"))
+        text = posted.call_args.kwargs["json"]["text"]
+        assert len(text) <= 220 or text.endswith("more")
+        assert "+1 more" in text or "+2 more" in text or "+3 more" in text or "+4 more" in text or "+5 more" in text or "+6 more" in text or "+7 more" in text
+        body, _, suffix = text.rpartition("\n")
+        assert suffix.startswith("+") and suffix.endswith(" more")
+        for line in body.splitlines():
+            assert line in (["Weekly brief aborted: " + lines[0]] + lines)
+
+    def test_retry_saves_both_drafts_and_names_the_figure(self, monkeypatch, tmp_path):
+        from weekly_brief_v2 import BriefDataUnavailable, _synthesize
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        monkeypatch.setenv("WEEKLY_LOG_DIR", str(tmp_path))
+        monkeypatch.setenv("SLACK_WEBHOOK_URL", "")
+        calls = []
+
+        def fake_llm(user, max_tokens=1800, temp=0.7):
+            calls.append(user)
+            if len(calls) == 1:
+                return "## WEEK IN REVIEW\n164,044 shares changed hands.\n"
+            return "## WEEK IN REVIEW\nVolume was heavy.\n"
+
+        monkeypatch.setattr("weekly_brief_v2._llm", fake_llm)
+        monkeypatch.setattr("weekly_brief_v2._rewrite_in_voice", lambda text: text)
+        feed = _fixture("ad_breadth.txt")
+        _synthesize(feed, set(), {"week_ahead_bullets": []}, week_ending="2026-11-20")
+        assert "164,044" in calls[1]
+        assert "Replace with the feed value or remove." in calls[1]
+        folder = tmp_path / "2026-11-20"
+        assert (folder / "feed.txt").read_text(encoding="utf-8") == feed
+        assert "164,044" in (folder / "draft_1.md").read_text(encoding="utf-8")
+        assert "Volume was heavy" in (folder / "draft_2.md").read_text(encoding="utf-8")
+        assert json.loads((folder / "errors.json").read_text(encoding="utf-8")) == []
+
+    def test_second_failure_aborts_without_scrubbing(self, monkeypatch, tmp_path):
+        from weekly_brief_v2 import BriefDataUnavailable, _synthesize
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        monkeypatch.setenv("WEEKLY_LOG_DIR", str(tmp_path))
+        monkeypatch.setattr("weekly_brief_v2._llm", lambda *a, **k: "## WEEK IN REVIEW\n164,044 shares changed hands.\n")
+        monkeypatch.setattr("weekly_brief_v2._rewrite_in_voice", lambda text: text)
+        alerts = []
+        monkeypatch.setattr("weekly_brief_v2._alert_weekly_failure", lambda *a, **k: alerts.append(a[0]))
+        with pytest.raises(BriefDataUnavailable, match="164,044"):
+            _synthesize("WEEK: none\n", set(), {"week_ahead_bullets": []}, week_ending="2026-11-27")
+        saved = json.loads((tmp_path / "2026-11-27" / "errors.json").read_text(encoding="utf-8"))
+        assert len(saved) == 1
+        assert "164,044" in saved[0]
+        assert "164,044" in alerts[0]
+        assert (tmp_path / "2026-11-27" / "draft_2.md").exists()
+
+    def test_parser_crash_aborts_with_the_error(self, monkeypatch, tmp_path):
+        from weekly_brief_v2 import BriefDataUnavailable, _synthesize
+
+        monkeypatch.setenv("ANTHROPIC_API_KEY", "test-key")
+        monkeypatch.setenv("WEEKLY_LOG_DIR", str(tmp_path))
+        monkeypatch.setattr("weekly_brief_v2._llm", lambda *a, **k: "## WEEK IN REVIEW\nPlain text.\n")
+        monkeypatch.setattr("weekly_brief_v2._rewrite_in_voice", lambda text: text)
+
+        def boom(_text):
+            raise RuntimeError("boom")
+
+        monkeypatch.setattr("numeric_claims.parse_numbers", boom)
+        with pytest.raises(BriefDataUnavailable, match="numeric-check crashed: boom"):
+            _synthesize("1\n", set(), {"week_ahead_bullets": []}, week_ending="2026-11-27")
+
+    def test_prune_keeps_twelve_weeks(self, tmp_path):
+        from weekly_brief_v2 import _prune_weekly_logs
+
+        for day in range(1, 15):
+            (tmp_path / f"2026-01-{day:02d}").mkdir()
+        (tmp_path / "notes").mkdir()
+        _prune_weekly_logs(tmp_path, keep=12)
+        names = sorted(p.name for p in tmp_path.iterdir())
+        assert "notes" in names
+        assert "2026-01-01" not in names
+        assert "2026-01-02" not in names
+        assert "2026-01-14" in names
+        assert len([name for name in names if name.startswith("2026")]) == 12
+
+
+class TestWeeklyCheckCli:
+    def test_check_only_uses_the_saved_draft(self, tmp_path, capsys):
+        from send_weekly_brief import run_check_only
+
+        folder = tmp_path / "2026-11-20"
+        folder.mkdir()
+        (folder / "feed.txt").write_text(_fixture("ad_breadth.txt"), encoding="utf-8")
+        (folder / "draft_1.md").write_text(
+            "## WEEK IN REVIEW\n164,044 shares changed hands.\n",
+            encoding="utf-8",
+        )
+        (folder / "ctx.json").write_text("{}", encoding="utf-8")
+        errors = run_check_only(folder)
+        assert len(errors) == 1
+        assert "164,044" in capsys.readouterr().out
+
+    @patch("send_weekly_brief.save_preview")
+    @patch("send_weekly_brief.render_weekly_brief", return_value=("<p>x</p>", "x"))
+    @patch("send_weekly_brief.build_weekly_brief")
+    def test_dry_run_forwards_as_of_and_stays_quiet(self, mock_build, _render, _preview, tmp_path, monkeypatch):
+        from send_weekly_brief import run_weekly_brief
+
+        mock_build.return_value = {
+            "date_range": {"label": "Week of November 16–20, 2026"},
+            "subject": "Week ahead",
+            "data_stale": False,
+        }
+        monkeypatch.chdir(tmp_path)
+        when = datetime(2026, 11, 22, 18, 0)
+        run_weekly_brief(dry_run=True, as_of=when)
+        assert mock_build.call_args.kwargs["as_of"] == when
+        assert mock_build.call_args.kwargs["notify"] is False
